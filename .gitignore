@@ -1,0 +1,9 @@
+build/
+.env*
+.vscode/
+**/tests/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
