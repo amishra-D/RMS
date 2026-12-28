@@ -13,24 +13,28 @@ enum class EventType : uint8_t {
 
 struct TradeEvent {
   // 8-byte fields (grouped first to avoid padding)
-  int64_t  inId        = 0;   // unique identity + tiebreaker
-  int64_t  sqlDateTime = 0;   // parsed YYYYMMDDHHMMSS (or epoch ticks)
-  int64_t  dateTime    = 0;   // default sort key
-  int64_t  strikePrice = 0;   // numeric(20,6) -> scaled x 10^6 (Px6)
-  int64_t  tradePrice  = 0;   // numeric(20,6) -> scaled x 10^6 (Px6)
-  uint64_t enqueueNs   = 0;   // optional latency trace timestamp
+  int64_t  inId            = 0;   // unique identity + tiebreaker
+  uint64_t seqNo           = 0;   // monotonic journal / Redpanda sequence number
+  uint64_t exchangeTradeId = 0;   // exchange trade ID (Ophix t-cap parity)
+  int64_t  sqlDateTime     = 0;   // parsed YYYYMMDDHHMMSS (or epoch ticks)
+  int64_t  dateTime        = 0;   // default sort key
+  int64_t  strikePrice     = 0;   // numeric(20,6) -> scaled x 10^6 (Px6)
+  int64_t  tradePrice      = 0;   // numeric(20,6) -> scaled x 10^6 (Px6)
+  uint64_t enqueueNs       = 0;   // optional latency trace timestamp
 
   // 4-byte fields
-  int32_t  expiryDate  = 0;   // YYYYMMDD (0 = NULL)
-  int32_t  tradeQty    = 0;
-  int32_t  pendingQty  = 0;
-  int32_t  mainTradeId = 0;   // int in SQL
-  int32_t  customId    = 0;   // nullable int in SQL
-  uint32_t nullMask    = 0;   // bit i = FieldId::... (1 = SQL NULL)
+  uint32_t instrumentId = 0;      // canonical internal instrument ID (Ophix d-sym)
+  int32_t  expiryDate   = 0;      // YYYYMMDD (0 = NULL)
+  int32_t  tradeQty     = 0;
+  int32_t  pendingQty   = 0;
+  int32_t  mainTradeId  = 0;      // int in SQL
+  int32_t  customId     = 0;      // nullable int in SQL
+  uint32_t nullMask     = 0;      // bit i = FieldId::... (1 = SQL NULL)
 
   // 1-byte fields
-  uint8_t  optType     = 0;   // 0 = XX/None, 1 = CE, 2 = PE
-  uint8_t  buySellFlag = 0;   // 0 = Sell, 1 = Buy
+  uint8_t  eventVersion = 1;      // schema version for forward compatibility
+  uint8_t  optType      = 0;      // 0 = XX/None, 1 = CE, 2 = PE
+  uint8_t  buySellFlag  = 0;      // 0 = Sell, 1 = Buy
 
   // Fixed string buffers (no std::string, no pointers -> trivially copyable)
   char tradeNum[48]     = {}; // nvarchar(80) in SQL; bump to [81] for zero truncation
