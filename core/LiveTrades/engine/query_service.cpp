@@ -1,6 +1,7 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -9,29 +10,36 @@ namespace trades {
 namespace {
 
 struct CompiledFilter {
-  const FilterPred*            raw = nullptr;
-  bool                         isStr = false;
-  std::string                  strLower;
-  std::vector<std::string>     inStrLower;
-  std::unordered_set<int64_t>  inI64Set;
-  bool                         useI64Set = false;
+  const FilterPred*           raw = nullptr;
+  bool                        isStr = false;
+  bool                        isArena = false;
+  std::string                 strLower;
+  std::vector<std::string>    inStrLower;
+  std::unordered_set<int64_t> inI64Set;
+  bool                        useI64Set = false;
 };
 
 struct CompiledCursorValue {
   FieldId     field = FieldId::InId;
   bool        isNull = false;
   bool        isStr = false;
+  bool        isArena = false;
   int64_t     i64 = 0;
   std::string strLower;
 };
+
+std::string_view arenaView(const TradeRow& r, FieldId f, const ByteArena& arena) noexcept {
+  return (f == FieldId::TradeNum) ? arena.get(r.tradeNum) : arena.get(r.orderNum);
+}
 
 std::vector<CompiledFilter> compileFilters(const std::vector<FilterPred>& filters) {
   std::vector<CompiledFilter> out;
   out.reserve(filters.size());
   for (const FilterPred& f : filters) {
     CompiledFilter cf;
-    cf.raw   = &f;
-    cf.isStr = isStringField(f.field);
+    cf.raw     = &f;
+    cf.isStr   = isStringField(f.field);
+    cf.isArena = isArenaStringField(f.field);
     if (cf.isStr) {
       if (f.op == FilterOp::In) {
         cf.inStrLower.reserve(f.inStr.size());
@@ -50,13 +58,37 @@ std::vector<CompiledFilter> compileFilters(const std::vector<FilterPred>& filter
   return out;
 }
 
-bool matchesFilter(const TradeRow& r, const CompiledFilter& cf, const StringPool& pool) {
+bool matchesFilter(const TradeRow& r,
+                   const CompiledFilter& cf,
+                   const StringPool& pool,
+                   const ByteArena& arena) {
   const FilterPred& f = *cf.raw;
   const bool nullVal  = isFieldNull(r, f.field);
 
   if (f.op == FilterOp::IsNull)    return nullVal;
   if (f.op == FilterOp::IsNotNull) return !nullVal;
   if (nullVal)                     return false; // SQL semantics: NULL fails comparisons
+
+  if (cf.isArena) {
+    const std::string_view val = arenaView(r, f.field, arena);
+    switch (f.op) {
+      case FilterOp::Eq:         return equalsAsciiCI(val, cf.strLower);
+      case FilterOp::Neq:        return !equalsAsciiCI(val, cf.strLower);
+      case FilterOp::Gt:         return compareAsciiCI(val, cf.strLower) > 0;
+      case FilterOp::Gte:        return compareAsciiCI(val, cf.strLower) >= 0;
+      case FilterOp::Lt:         return compareAsciiCI(val, cf.strLower) < 0;
+      case FilterOp::Lte:        return compareAsciiCI(val, cf.strLower) <= 0;
+      case FilterOp::Contains:   return containsAsciiCI(val, cf.strLower);
+      case FilterOp::StartsWith: return startsWithAsciiCI(val, cf.strLower);
+      case FilterOp::In:
+        for (const std::string& cand : cf.inStrLower) {
+          if (equalsAsciiCI(val, cand)) return true;
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
 
   if (cf.isStr) {
     const StrId sid = static_cast<StrId>(getFieldI64(r, f.field));
@@ -103,20 +135,28 @@ bool matchesFilter(const TradeRow& r, const CompiledFilter& cf, const StringPool
 
 bool matchesAllFilters(const TradeRow& r,
                        const std::vector<CompiledFilter>& filters,
-                       const StringPool& pool) {
+                       const StringPool& pool,
+                       const ByteArena& arena) {
   for (const CompiledFilter& cf : filters) {
-    if (!matchesFilter(r, cf, pool)) return false;
+    if (!matchesFilter(r, cf, pool, arena)) return false;
   }
   return true;
 }
 
 // SQL Server NULL ordering: NULL is strictly smaller than any non-NULL value.
-int compareField(const TradeRow& a, const TradeRow& b, FieldId f, const StringPool& pool) {
+int compareField(const TradeRow& a,
+                 const TradeRow& b,
+                 FieldId f,
+                 const StringPool& pool,
+                 const ByteArena& arena) {
   const bool aNull = isFieldNull(a, f);
   const bool bNull = isFieldNull(b, f);
   if (aNull || bNull) {
     if (aNull && bNull) return 0;
     return aNull ? -1 : 1;
+  }
+  if (isArenaStringField(f)) {
+    return compareAsciiCI(arenaView(a, f, arena), arenaView(b, f, arena));
   }
   if (isStringField(f)) {
     const StrId sa = static_cast<StrId>(getFieldI64(a, f));
@@ -133,11 +173,15 @@ int compareField(const TradeRow& a, const TradeRow& b, FieldId f, const StringPo
 
 int compareRowToCursorVal(const TradeRow& r,
                           const CompiledCursorValue& cv,
-                          const StringPool& pool) {
+                          const StringPool& pool,
+                          const ByteArena& arena) {
   const bool rNull = isFieldNull(r, cv.field);
   if (rNull || cv.isNull) {
     if (rNull && cv.isNull) return 0;
     return rNull ? -1 : 1;
+  }
+  if (cv.isArena) {
+    return compareAsciiCI(arenaView(r, cv.field, arena), cv.strLower);
   }
   if (cv.isStr) {
     const StrId sr = static_cast<StrId>(getFieldI64(r, cv.field));
@@ -153,9 +197,10 @@ int compareRowToCursorVal(const TradeRow& r,
 int compareRows(const TradeRow& a,
                 const TradeRow& b,
                 const std::vector<SortKey>& effectiveOrder,
-                const StringPool& pool) {
+                const StringPool& pool,
+                const ByteArena& arena) {
   for (const SortKey& sk : effectiveOrder) {
-    const int c = compareField(a, b, sk.field, pool);
+    const int c = compareField(a, b, sk.field, pool, arena);
     if (c != 0) {
       return sk.dir == SortDir::Asc ? c : -c;
     }
@@ -167,9 +212,10 @@ int compareRows(const TradeRow& a,
 int compareRowToCursor(const TradeRow& r,
                        const std::vector<SortKey>& effectiveOrder,
                        const std::vector<CompiledCursorValue>& cursor,
-                       const StringPool& pool) {
+                       const StringPool& pool,
+                       const ByteArena& arena) {
   for (size_t i = 0; i < effectiveOrder.size(); ++i) {
-    const int c = compareRowToCursorVal(r, cursor[i], pool);
+    const int c = compareRowToCursorVal(r, cursor[i], pool, arena);
     if (c != 0) {
       return effectiveOrder[i].dir == SortDir::Asc ? c : -c;
     }
@@ -215,14 +261,15 @@ std::vector<CompiledCursorValue> compileCursor(const std::vector<SortKey>& displ
   for (size_t i = 0; i < displayOrder.size(); ++i) {
     const CursorValue& src = raw[i];
     CompiledCursorValue cc;
-    cc.field  = displayOrder[i].field;
-    cc.isNull = src.isNull;
-    cc.isStr  = isStringField(cc.field);
-    cc.i64    = src.i64;
+    cc.field   = displayOrder[i].field;
+    cc.isNull  = src.isNull;
+    cc.isStr   = isStringField(cc.field);
+    cc.isArena = isArenaStringField(cc.field);
+    cc.i64     = src.i64;
     if (cc.isStr && !cc.isNull) {
       if (!src.str.empty()) {
         cc.strLower = StringPool::toLowerCopy(src.str);
-      } else {
+      } else if (!cc.isArena) {
         cc.strLower = pool.getLower(static_cast<StrId>(src.i64));
       }
     }
@@ -233,7 +280,8 @@ std::vector<CompiledCursorValue> compileCursor(const std::vector<SortKey>& displ
 
 std::vector<CursorValue> buildCursor(const TradeRow& r,
                                      const std::vector<SortKey>& displayOrder,
-                                     const StringPool& pool) {
+                                     const StringPool& pool,
+                                     const ByteArena& arena) {
   std::vector<CursorValue> out;
   out.reserve(displayOrder.size());
   for (const SortKey& sk : displayOrder) {
@@ -241,9 +289,14 @@ std::vector<CursorValue> buildCursor(const TradeRow& r,
     cv.field  = sk.field;
     cv.isNull = isFieldNull(r, sk.field);
     if (!cv.isNull) {
-      cv.i64 = getFieldI64(r, sk.field);
-      if (isStringField(sk.field)) {
-        cv.str = pool.get(static_cast<StrId>(cv.i64));
+      if (isArenaStringField(sk.field)) {
+        const std::string_view sv = arenaView(r, sk.field, arena);
+        cv.str.assign(sv.data(), sv.size());
+      } else {
+        cv.i64 = getFieldI64(r, sk.field);
+        if (isStringField(sk.field)) {
+          cv.str = pool.get(static_cast<StrId>(cv.i64));
+        }
       }
     }
     out.push_back(std::move(cv));
@@ -255,6 +308,12 @@ std::vector<CursorValue> buildCursor(const TradeRow& r,
 
 TradePage Engine::queryTrades(const TradeQuery& q) const {
   TradePage page;
+
+  // Capture consistent snapshot watermark once at query entry.
+  const uint32_t snapCount = publishedCount_.load(std::memory_order_acquire);
+  page.asOfSeqNo = publishedSeqNo_.load(std::memory_order_acquire);
+  const bool hasColdRows = coldPersistedInId_.load(std::memory_order_acquire) > 0;
+
   const int32_t limit = q.limit < 1 ? 100 : q.limit;
   const size_t  take  = static_cast<size_t>(limit) + 1;
 
@@ -275,11 +334,14 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
   CandMode                            candMode      = CandMode::All;
   const PostingList*                  singleList    = nullptr;
   std::vector<const PostingList*>     multiLists;
-  size_t                              estCandidates = rows_.size();
+  size_t                              estCandidates = static_cast<size_t>(snapCount);
   bool                                roleCheck     = false;
   const std::unordered_set<DealerId>* groupSet      = nullptr;
 
-  if (q.role == UserRole::Broker) {
+  if (snapCount == 0) {
+    candMode = CandMode::Empty;
+    estCandidates = 0;
+  } else if (q.role == UserRole::Broker) {
     auto it = byBroker_.find(q.userCode);
     if (it == byBroker_.end() || it->second.empty()) {
       candMode = CandMode::Empty;
@@ -373,12 +435,14 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
     } else {
       page.hasNextPage     = false;
       page.hasPreviousPage = q.hasCursor;
+      page.hasOlderInCold  = hasColdRows;
     }
     return page;
   }
 
   // Fast path: no filters, single contiguous/posting list, monotonic (dateTime, inId),
   // default sort (DateTime DESC, InId DESC) or its exact flip (ASC, ASC).
+  // Uses O(log N) binary search when a cursor is supplied (fixes BACKWARD & deep pages).
   const bool isDefaultDesc =
       effectiveOrder.size() == 2 &&
       effectiveOrder[0].field == FieldId::DateTime &&
@@ -398,28 +462,60 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
   if (dateTimeMonotonic_ && compiledFilters.empty() && !roleCheck &&
       (candMode == CandMode::All || candMode == CandMode::SingleList) &&
       (isDefaultDesc || isDefaultAsc)) {
-    const size_t n = (candMode == CandMode::All) ? rows_.size() : singleList->size();
+    // Clamp posting list to the captured snapshot count.
+    size_t n = (candMode == CandMode::All)
+                   ? static_cast<size_t>(snapCount)
+                   : singleList->size();
+    if (candMode == CandMode::SingleList) {
+      while (n > 0 && (*singleList)[n - 1] >= snapCount) {
+        --n;
+      }
+    }
     page.totalRecords = static_cast<int64_t>(n);
 
+    auto idxAt = [&](size_t pos) -> uint32_t {
+      return (candMode == CandMode::All)
+                 ? static_cast<uint32_t>(pos)
+                 : (*singleList)[pos];
+    };
+
     if (isDefaultDesc) {
-      for (size_t k = n; k > 0 && picked.size() < take; --k) {
-        const uint32_t idx = (candMode == CandMode::All)
-                                 ? static_cast<uint32_t>(k - 1)
-                                 : (*singleList)[k - 1];
-        if (useCursor && compareRowToCursor(rows_[idx], effectiveOrder, compiledCursor, pool_) <= 0) {
-          continue;
+      // Array is ascending by (dateTime, inId). In DESC order, rows strictly
+      // after the cursor form a prefix [0 .. hi).
+      size_t hi = n;
+      if (useCursor) {
+        size_t l = 0, r = n;
+        while (l < r) {
+          const size_t mid = l + (r - l) / 2;
+          if (compareRowToCursor(row(idxAt(mid)), effectiveOrder, compiledCursor, pool_, arena_) > 0) {
+            l = mid + 1;
+          } else {
+            r = mid;
+          }
         }
-        picked.push_back(idx);
+        hi = l;
+      }
+      for (size_t k = hi; k > 0 && picked.size() < take; --k) {
+        picked.push_back(idxAt(k - 1));
       }
     } else {
-      for (size_t k = 0; k < n && picked.size() < take; ++k) {
-        const uint32_t idx = (candMode == CandMode::All)
-                                 ? static_cast<uint32_t>(k)
-                                 : (*singleList)[k];
-        if (useCursor && compareRowToCursor(rows_[idx], effectiveOrder, compiledCursor, pool_) <= 0) {
-          continue;
+      // Array is ascending by (dateTime, inId). In ASC order (including BACKWARD
+      // from DESC display order), rows strictly after cursor form suffix [lo .. n).
+      size_t lo = 0;
+      if (useCursor) {
+        size_t l = 0, r = n;
+        while (l < r) {
+          const size_t mid = l + (r - l) / 2;
+          if (compareRowToCursor(row(idxAt(mid)), effectiveOrder, compiledCursor, pool_, arena_) <= 0) {
+            l = mid + 1;
+          } else {
+            r = mid;
+          }
         }
-        picked.push_back(idx);
+        lo = l;
+      }
+      for (size_t k = lo; k < n && picked.size() < take; ++k) {
+        picked.push_back(idxAt(k));
       }
     }
   } else {
@@ -427,16 +523,17 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
     // Counts TotalRecords BEFORE cursor seek (exact GetAllTrades_V3 rule) and
     // keeps only the top (limit + 1) rows in a bounded heap: O(N log limit).
     auto better = [&](uint32_t a, uint32_t b) {
-      return compareRows(rows_[a], rows_[b], effectiveOrder, pool_) < 0;
+      return compareRows(row(a), row(b), effectiveOrder, pool_, arena_) < 0;
     };
 
     int64_t total = 0;
     auto consider = [&](uint32_t idx) {
-      const TradeRow& r = rows_[idx];
+      if (idx >= snapCount) return;
+      const TradeRow& r = row(idx);
       if (roleCheck && !allowRole(r, q.role, q.userCode, groupSet)) return;
-      if (!compiledFilters.empty() && !matchesAllFilters(r, compiledFilters, pool_)) return;
+      if (!compiledFilters.empty() && !matchesAllFilters(r, compiledFilters, pool_, arena_)) return;
       ++total;
-      if (useCursor && compareRowToCursor(r, effectiveOrder, compiledCursor, pool_) <= 0) return;
+      if (useCursor && compareRowToCursor(r, effectiveOrder, compiledCursor, pool_, arena_) <= 0) return;
 
       if (picked.size() < take) {
         picked.push_back(idx);
@@ -451,8 +548,7 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
     };
 
     if (candMode == CandMode::All) {
-      const uint32_t n = static_cast<uint32_t>(rows_.size());
-      for (uint32_t idx = 0; idx < n; ++idx) {
+      for (uint32_t idx = 0; idx < snapCount; ++idx) {
         consider(idx);
       }
     } else if (candMode == CandMode::SingleList) {
@@ -485,11 +581,12 @@ TradePage Engine::queryTrades(const TradeQuery& q) const {
   } else {
     page.hasNextPage     = hasMore;
     page.hasPreviousPage = q.hasCursor;
+    page.hasOlderInCold  = hasColdRows && !hasMore;
   }
 
   if (!picked.empty()) {
-    page.startCursor = buildCursor(rows_[picked.front()], displayOrder, pool_);
-    page.endCursor   = buildCursor(rows_[picked.back()], displayOrder, pool_);
+    page.startCursor = buildCursor(row(picked.front()), displayOrder, pool_, arena_);
+    page.endCursor   = buildCursor(row(picked.back()), displayOrder, pool_, arena_);
   }
   page.rowIndices = std::move(picked);
   return page;
